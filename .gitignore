@@ -19,3 +19,6 @@ scripts/.xjar-sb3/
 scripts/xjar4springboot3-master.tar.gz
 frontend/dist
 frontend/node_modules
+
+# 平台运行期数据：AgentScope 会话状态、导入的技能包、上下文压缩索引与逐出文件
+data/

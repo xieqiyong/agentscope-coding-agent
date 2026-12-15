@@ -20,24 +20,34 @@ import io.agentscope.core.ReActAgent;
 import io.agentscope.core.event.ConfirmResult;
 import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.extensions.model.openai.OpenAIChatModel;
 import io.agentscope.core.permission.PermissionContextState;
 import io.agentscope.core.permission.PermissionRule;
+import io.agentscope.core.state.AgentState;
 import io.agentscope.core.tool.ToolSuspendException;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
+import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
+import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
+import io.agentscope.harness.agent.middleware.CompactionMiddleware;
+import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import jakarta.annotation.Resource;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * AgentScope 运行时适配器。
@@ -46,17 +56,25 @@ import java.util.Map;
 @Component
 public class AgentScopeRuntimeAdapter {
 
+    private static final Logger log = LoggerFactory.getLogger(AgentScopeRuntimeAdapter.class);
+
     /**
-     * 上下文压缩触发阈值（估算 token），可通过 agent.runtime.context-compression.threshold-tokens 配置。
+     * 框架主状态（AgentState）在状态存储里的组件标识，与 ReActAgent 内部使用的字面量保持一致。
+     */
+    private static final String AGENT_STATE_COMPONENT_ID = "agent_state";
+
+    /**
+     * 上下文压缩触发阈值（估算 token），对应内置压缩的 triggerTokens。
+     * 中文注释：必须大于框架的保留预算（默认上限 8000），压缩后上下文回落到保留量加摘要，再次越界才重触发。
      */
     @org.springframework.beans.factory.annotation.Value("${agent.runtime.context-compression.threshold-tokens:16000}")
     private int compressionThresholdTokens;
 
     /**
-     * 压缩时保留最近的消息条数。
+     * 压缩工作区根目录：框架的索引与逐出文件存放在此目录下（按工作区 ID 分子目录），不写入用户项目目录。
      */
-    @org.springframework.beans.factory.annotation.Value("${agent.runtime.context-compression.keep-recent-messages:8}")
-    private int compressionKeepRecentMessages;
+    @org.springframework.beans.factory.annotation.Value("${agent.runtime.context-compression.data-dir:data/compaction}")
+    private String compressionDataDir;
 
 
     @Resource
@@ -93,7 +111,7 @@ public class AgentScopeRuntimeAdapter {
 
         AgentScopeTraceRecorder recorder = new AgentScopeTraceRecorder(context, sink);
         try {
-            List<Msg> inputMessages = buildInputMessages(context);
+            List<Msg> inputMessages = buildInputMessages(context, sessionBinding);
             // 按开关在 harness 底座与原 ReActAgent 之间分流。两者 streamEvents 都返回 core.event.AgentEvent，
             // 复用同一个 recorder 做旁路观察和翻译。
             if (harnessProperties.isEnabled()) {
@@ -115,8 +133,9 @@ public class AgentScopeRuntimeAdapter {
      */
     private void runReact(RuntimeContext context, AgentScopeSessionBinding sessionBinding,
                           AgentScopeTraceRecorder recorder, List<Msg> inputMessages) throws Exception {
-        try (ReActAgent agent = buildAgent(context, sessionBinding)) {
-            agent.streamEvents(inputMessages)
+        try (WorkspaceManager compactionWorkspace = openCompactionWorkspace(context);
+             ReActAgent agent = buildAgent(context, sessionBinding, compactionWorkspace)) {
+            agent.streamEvents(inputMessages, agentScopeRuntimeContext(sessionBinding))
                     .doOnNext(recorder::record)
                     .collectList()
                     .block(Duration.ofSeconds(context.getTimeoutSeconds()));
@@ -129,7 +148,8 @@ public class AgentScopeRuntimeAdapter {
     private void runHarness(RuntimeContext context, AgentScopeSessionBinding sessionBinding,
                             AgentScopeTraceRecorder recorder, List<Msg> inputMessages) throws Exception {
         try (HarnessAgent agent = buildHarnessAgent(context, sessionBinding)) {
-            agent.streamEvents(inputMessages)
+            // 与 ReAct 路径使用同一套 RuntimeContext，保证两条路径读写同一个状态键
+            agent.streamEvents(inputMessages, agentScopeRuntimeContext(sessionBinding))
                     .doOnNext(recorder::record)
                     .collectList()
                     .block(Duration.ofSeconds(context.getTimeoutSeconds()));
@@ -170,10 +190,11 @@ public class AgentScopeRuntimeAdapter {
         }
         emitSessionLoaded(context, sink, sessionBinding, elapsedMs(startedNanos));
 
-        try (ReActAgent agent = buildAgent(context, sessionBinding)) {
+        try (WorkspaceManager compactionWorkspace = openCompactionWorkspace(context);
+             ReActAgent agent = buildAgent(context, sessionBinding, compactionWorkspace)) {
             AgentScopeTraceRecorder recorder = new AgentScopeTraceRecorder(context, sink);
             List<Msg> inputMessages = buildConfirmMessages(payload, approved);
-            agent.streamEvents(inputMessages)
+            agent.streamEvents(inputMessages, agentScopeRuntimeContext(sessionBinding))
                     .doOnNext(recorder::record)
                     .collectList()
                     .block(Duration.ofSeconds(context.getTimeoutSeconds()));
@@ -188,7 +209,46 @@ public class AgentScopeRuntimeAdapter {
         }
     }
 
-    private ReActAgent buildAgent(RuntimeContext context, AgentScopeSessionBinding sessionBinding) {
+    /**
+     * 构建传给 AgentScope 的运行上下文。
+     * 中文注释：框架用 ctx.userId 与 ctx.sessionId 定位状态存储里的键（state:&lt;userId&gt;:&lt;sessionId&gt;）。
+     * 之前调用的是不带上下文的 streamEvents，框架落到默认 userId "unknown"，而会话管理器检查的是
+     * "coding-agent" 下的键，两者永远对不上：平台每轮都判定状态不存在、把数据库历史整段重新喂入，
+     * 而框架其实又从 "unknown" 键恢复了上一轮的状态，于是历史被重复叠加、逐轮膨胀，压缩结果也读不回来。
+     */
+    private io.agentscope.core.agent.RuntimeContext agentScopeRuntimeContext(AgentScopeSessionBinding sessionBinding) {
+        io.agentscope.core.agent.RuntimeContext.Builder builder =
+                io.agentscope.core.agent.RuntimeContext.builder()
+                        .userId(AgentScopeSessionManager.storeUserId());
+        if (sessionBinding.isEnabled()) {
+            builder.sessionId(sessionBinding.getSessionId());
+        }
+        return builder.build();
+    }
+
+    /**
+     * 打开压缩专用的工作区管理器。
+     * 中文注释：内置压缩需要一个 WorkspaceManager 来存放索引与逐出的大结果；这里固定指向平台 data 目录，
+     * 绝不指向用户项目根目录，避免框架向用户代码仓库写入文件。
+     */
+    private WorkspaceManager openCompactionWorkspace(RuntimeContext context) {
+        try {
+            Path projectRoot = Path.of(context.getWorkspace().getRootPath()).toAbsolutePath().normalize();
+            Path root = Path.of(compressionDataDir).toAbsolutePath().normalize()
+                    .resolve(String.valueOf(context.getWorkspace().getId()));
+            if (root.equals(projectRoot) || root.startsWith(projectRoot)) {
+                // 防御：压缩目录一旦落到用户项目内就拒绝启动，守住工作区边界
+                throw new IllegalStateException("上下文压缩目录不能位于用户项目目录内：" + root);
+            }
+            Files.createDirectories(root);
+            return new WorkspaceManager(root);
+        } catch (java.io.IOException e) {
+            throw new RuntimeException("初始化上下文压缩目录失败: " + e.getMessage(), e);
+        }
+    }
+
+    private ReActAgent buildAgent(RuntimeContext context, AgentScopeSessionBinding sessionBinding,
+                                  WorkspaceManager compactionWorkspace) {
         PermissionContextState permissionContext = permissionContextFactory.build();
         ReActAgent.Builder agentBuilder = ReActAgent.builder()
                 .name("coding-agent")
@@ -198,8 +258,18 @@ public class AgentScopeRuntimeAdapter {
                 .toolkit(buildToolkit(context))
                 .permissionContext(permissionContext)
                 .maxIters(context.getMaxIterations())
-                // 上下文压缩中间件：ReAct 多轮后输入超过阈值时把较早历史压缩成摘要，控制 token 增长
-                .middleware(new ContextCompressionMiddleware(compressionThresholdTokens, compressionKeepRecentMessages));
+                // 上下文压缩：使用 AgentScope 内置的 CompactionMiddleware。每个推理步前检查，超过阈值时
+                // 把较早历史摘要化并写回 AgentState（跨步、跨轮次持续生效），之后再次越界会再次触发。
+                // 配置约束：triggerTokens 必须大于保留预算 keepTokens（框架默认按预算推导，上限 8000），
+                // 否则压缩后的上下文仍高于触发线，会每个推理步都重新摘要。触发线与保留量之间形成回差。
+                // 关闭 flushBeforeCompact：harness 的长期记忆刷写会额外调一次模型，平台已有自己的记忆系统。
+                .middleware(new CompactionMiddleware(
+                        compactionWorkspace,
+                        buildModel(context),
+                        CompactionConfig.builder()
+                                .triggerTokens(compressionThresholdTokens)
+                                .flushBeforeCompact(false)
+                                .build()));
 
         if (sessionBinding.isEnabled()) {
             agentBuilder.stateStore(sessionBinding.getStateStore())
@@ -376,9 +446,12 @@ public class AgentScopeRuntimeAdapter {
         return normalized;
     }
 
-    private List<Msg> buildInputMessages(RuntimeContext context) {
+    private List<Msg> buildInputMessages(RuntimeContext context, AgentScopeSessionBinding sessionBinding) {
         if (context.isAgentScopeSessionEnabled() && context.isAgentScopeStateExists()) {
-            return currentUserMessageOnly(context);
+            // 状态已存在：历史由框架从 AgentState 恢复，这里只补状态里看不到的直答轮次，再带上当前消息
+            List<Msg> messages = quickAnswerMessagesSinceLastAgentTurn(context, sessionBinding);
+            messages.add(new UserMessage(context.getCommand().getMessage()));
+            return messages;
         }
 
         List<Msg> messages = new ArrayList<>();
@@ -473,10 +546,96 @@ public class AgentScopeRuntimeAdapter {
         return StringUtils.hasText(normalized) ? normalized : "selected-agent";
     }
 
-    private List<Msg> currentUserMessageOnly(RuntimeContext context) {
-        List<Msg> messages = new ArrayList<>();
-        messages.add(new UserMessage(context.getCommand().getMessage()));
-        return messages;
+    /**
+     * 补入两次工具路径运行之间的「轻量直答」轮次。
+     * 中文注释：直答模式为了省 token 不经过 AgentScope 会话状态，它的问答只落在数据库里；而 AgentState
+     * 恢复后只认自己的消息序列，看不到这些轮次。这里以状态里最后一条用户消息为锚点，把数据库中该轮次
+     * 之后、本轮之前的直答问答按原顺序补进输入，由框架一并追加进状态，保证跨轮次记忆连续。
+     * 锚点按内容匹配且取最近一条；找不到或读取状态失败时不补入，退化为只带当前消息，不影响本轮运行。
+     */
+    private List<Msg> quickAnswerMessagesSinceLastAgentTurn(RuntimeContext context,
+                                                            AgentScopeSessionBinding sessionBinding) {
+        List<Msg> bridged = new ArrayList<>();
+        List<ConversationMessageEntity> recentMessages = context.getRecentMessages();
+        if (!sessionBinding.isEnabled() || sessionBinding.getStateStore() == null
+                || recentMessages == null || recentMessages.size() < 2) {
+            return bridged;
+        }
+        try {
+            String anchor = lastUserMessageText(sessionBinding);
+            if (anchor == null) {
+                return bridged;
+            }
+            int anchorIndex = -1;
+            for (int i = recentMessages.size() - 1; i >= 0; i--) {
+                ConversationMessageEntity message = recentMessages.get(i);
+                if (isRole(message, "USER") && !isCurrentMessage(context, message)
+                        && anchor.equals(message.getContent())) {
+                    anchorIndex = i;
+                    break;
+                }
+            }
+            if (anchorIndex < 0) {
+                return bridged;
+            }
+            // 锚点消息的回答已经在状态里，从它的下一条开始补
+            int start = anchorIndex + 1;
+            if (start < recentMessages.size() && isRole(recentMessages.get(start), "ASSISTANT")) {
+                start++;
+            }
+            for (int i = start; i < recentMessages.size(); i++) {
+                ConversationMessageEntity message = recentMessages.get(i);
+                if (isCurrentMessage(context, message)) {
+                    break;
+                }
+                if (!StringUtils.hasText(message.getContent())) {
+                    continue;
+                }
+                if (isRole(message, "USER")) {
+                    bridged.add(new UserMessage(message.getContent()));
+                } else if (isRole(message, "ASSISTANT")) {
+                    bridged.add(new AssistantMessage(message.getContent()));
+                }
+            }
+        } catch (Exception e) {
+            log.warn("读取 AgentScope 会话状态失败，本轮不补入直答轮次: {}", e.getMessage());
+            return new ArrayList<>();
+        }
+        if (!bridged.isEmpty()) {
+            log.info("会话 {} 补入 {} 条直答轮次消息", context.getConversationId(), bridged.size());
+        }
+        return bridged;
+    }
+
+    /**
+     * 读取会话状态里最后一条真实用户消息的文本。压缩摘要与工具结果不算用户消息。
+     */
+    private String lastUserMessageText(AgentScopeSessionBinding sessionBinding) {
+        AgentState state = sessionBinding.getStateStore()
+                .get(AgentScopeSessionManager.storeUserId(), sessionBinding.getSessionId(),
+                        AGENT_STATE_COMPONENT_ID, AgentState.class)
+                .orElse(null);
+        if (state == null || state.getContext() == null) {
+            return null;
+        }
+        List<Msg> contextMessages = state.getContext();
+        for (int i = contextMessages.size() - 1; i >= 0; i--) {
+            Msg message = contextMessages.get(i);
+            if (MsgRole.USER.equals(message.getRole())
+                    && !ConversationCompactor.SUMMARY_MSG_NAME.equals(message.getName())) {
+                return message.getTextContent();
+            }
+        }
+        return null;
+    }
+
+    private boolean isRole(ConversationMessageEntity message, String role) {
+        return message != null && role.equalsIgnoreCase(message.getRole());
+    }
+
+    private boolean isCurrentMessage(RuntimeContext context, ConversationMessageEntity message) {
+        return message != null && context.getUserMessageId() != null
+                && Objects.equals(context.getUserMessageId(), message.getId());
     }
 
     private void emitSessionBindingStarted(RuntimeContext context, RuntimeEventSink sink) {

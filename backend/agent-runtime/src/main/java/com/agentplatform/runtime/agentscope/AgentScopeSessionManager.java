@@ -22,6 +22,15 @@ public class AgentScopeSessionManager {
 
     private static final String AGENT_STATE_STORE_ID = "coding-agent";
 
+    /**
+     * 状态存储键中的 userId 段。
+     * 中文注释：AgentScope 用 RuntimeContext.userId 与 sessionId 定位状态键（state:&lt;userId&gt;:&lt;sessionId&gt;），
+     * 调用 streamEvents 时必须传入同样 userId 的 RuntimeContext，否则框架会落到默认的 "unknown"，与本类的 exists 检查对不上。
+     */
+    public static String storeUserId() {
+        return AGENT_STATE_STORE_ID;
+    }
+
     @Resource
     private AgentScopeSessionProperties properties;
 

@@ -37,10 +37,13 @@ agent:
     # 导入的 Agent Skills zip 包解压存放目录
     store-dir: data/skills
   runtime:
-    # 上下文压缩：ReAct 多轮累计输入超过阈值时，把较早历史用同模型压缩成摘要再送入
+    # 上下文压缩（AgentScope 内置 CompactionMiddleware）：较早历史超过阈值时摘要化并写回会话状态，
+    # 之后再次越界会再次触发。框架默认阈值 160000，定位是接近上下文上限时的兜底，调低会更早压缩。
+    # 约束：必须大于保留预算（框架按窗口推导，上限 8000），否则压缩后仍越界，每个推理步都会重新摘要。
     context-compression:
       threshold-tokens: 16000
-      keep-recent-messages: 8
+      # 索引与逐出文件的存放根目录（按工作区 ID 分子目录），位于平台 data 目录，不写入用户项目
+      data-dir: data/compaction
     multi-agent:
       # 单张任务图的并行节点上限；所有任务图共享一个有界工作线程池。
       max-concurrency: 4
